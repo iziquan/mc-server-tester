@@ -1,0 +1,16 @@
+referenceFile/
+.agents/
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# OS files
+.DS_Store
+Thumbs.db

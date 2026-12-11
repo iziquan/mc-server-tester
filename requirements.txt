@@ -1,0 +1,3 @@
+# Core & CLI: 100% Python Standard Library (0 dependencies)
+# Modern Desktop GUI:
+PyQt6>=6.6.0

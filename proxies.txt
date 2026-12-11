@@ -1,0 +1,4 @@
+# Danh sach SOCKS5 proxy (tuy chon) — moi dong 1 proxy theo dinh dang host:port
+# Vi du:
+# 127.0.0.1:1080
+# 192.168.1.10:9050
