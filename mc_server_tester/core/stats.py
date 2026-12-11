@@ -1,9 +1,9 @@
-"""Constant-memory O(1) latency histogram and run statistics tracker."""
+"""Constant-memory O(1) latency histogram with lock-free multi-shard aggregation."""
 from __future__ import annotations
 
 import time
 from collections import Counter
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 # Piecewise-linear bucket layout (1,431 integer buckets -> ~12 KB RAM total):
 #   [0, 10) ms         step 0.1 ms  -> 100 buckets (idx 0..99)
@@ -51,7 +51,7 @@ _BUCKET_VALUES: tuple[float, ...] = tuple(_bucket_midpoint(i) for i in range(_TO
 class LatencyHistogram:
     """
     Fixed-memory O(1) latency recorder with sub-millisecond accuracy at low latencies.
-    Computing (p50, p95, p99) scans at most 1,431 integers (~0.03 ms) regardless of sample count.
+    Supports lock-free merging across multi-thread event-loop shards.
     """
 
     __slots__ = ("_buckets", "count", "sum_ms", "min_ms", "max_ms")
@@ -73,6 +73,22 @@ class LatencyHistogram:
             self.min_ms = ms
         if ms > self.max_ms:
             self.max_ms = ms
+
+    def merge_from(self, other: LatencyHistogram) -> None:
+        if other.count == 0:
+            return
+        dst = self._buckets
+        src = other._buckets
+        for i in range(_TOTAL_BUCKETS):
+            c = src[i]
+            if c:
+                dst[i] += c
+        self.count += other.count
+        self.sum_ms += other.sum_ms
+        if other.min_ms < self.min_ms:
+            self.min_ms = other.min_ms
+        if other.max_ms > self.max_ms:
+            self.max_ms = other.max_ms
 
     @property
     def avg_ms(self) -> float:
@@ -120,17 +136,29 @@ class LatencyHistogram:
 
 
 class Stats:
-    """Thread-safe/event-loop-friendly aggregate counters backed by LatencyHistogram."""
+    """Per-shard or merged run statistics backed by LatencyHistogram."""
 
     __slots__ = ("attempts", "ok", "fail", "errors", "hist", "start")
 
-    def __init__(self) -> None:
+    def __init__(self, start_time: Optional[float] = None) -> None:
         self.attempts = 0
         self.ok = 0
         self.fail = 0
         self.errors: Counter[str] = Counter()
         self.hist = LatencyHistogram()
-        self.start = time.monotonic()
+        self.start = time.monotonic() if start_time is None else start_time
+
+    @classmethod
+    def merge_shards(cls, shards: Iterable[Stats], start_time: float) -> Stats:
+        merged = cls(start_time=start_time)
+        for s in shards:
+            merged.attempts += s.attempts
+            merged.ok += s.ok
+            merged.fail += s.fail
+            if s.errors:
+                merged.errors.update(dict(s.errors))
+            merged.hist.merge_from(s.hist)
+        return merged
 
     def record(self, ok: bool, latency_sec: float, err: Optional[str] = None) -> None:
         if ok:
@@ -159,6 +187,8 @@ class Stats:
         return {
             "target": f"{cfg.host}:{cfg.port}",
             "mode": cfg.mode,
+            "profile": getattr(cfg, "profile", "constant"),
+            "threads": getattr(cfg, "threads", 1),
             "concurrency": cfg.concurrency,
             "duration": round(el, 3),
             "attempts": self.attempts,

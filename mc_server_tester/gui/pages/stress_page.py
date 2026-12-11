@@ -1,4 +1,4 @@
-"""Modern PyQt6 Stress-Test Dashboard Page with Quick Presets, Antialiased LiveChart & O(1) Stats."""
+"""Modern PyQt6 Stress-Test Dashboard Page with Preset Library, Multi-Thread Shards & Load Profiles."""
 from __future__ import annotations
 
 import json
@@ -30,7 +30,15 @@ from PyQt6.QtWidgets import (
 )
 
 from ... import __app_name__
-from ...models import PROTOCOL_PRESETS, STRESS_MODES, StressConfig, TickSnapshot
+from ...models import (
+    DEFAULT_THREADS,
+    LOAD_PROFILES,
+    PROTOCOL_PRESETS,
+    STRESS_MODES,
+    StressConfig,
+    TickSnapshot,
+)
+from ...presets import BENCHMARK_PRESETS, BenchmarkPreset
 from ...protocol.dns_srv import parse_host_port
 from ..widgets.live_chart import LiveThroughputChart
 from ..widgets.stat_card import StatCard
@@ -47,21 +55,22 @@ class StressPage(QWidget):
         self._last_summary: Optional[dict[str, Any]] = None
         self._target_duration: float = 30.0
         self._err_row_map: dict[str, int] = {}
+        self._applying_preset: bool = False
 
         self._build_ui()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(20, 18, 20, 16)
-        root.setSpacing(12)
+        root.setContentsMargins(20, 16, 20, 14)
+        root.setSpacing(10)
 
-        # Header + Quick Presets
+        # Header + Featured Quick-Preset Pills
         hdr = QHBoxLayout()
         title_box = QVBoxLayout()
         title_box.setSpacing(2)
-        t = QLabel(f"{__app_name__} — Load Benchmark")
+        t = QLabel(f"{__app_name__} — Multi-Core Load Benchmark")
         t.setProperty("role", "page_title")
-        s = QLabel("Pre-resolved DNS • Coalesced Frames • O(1) Limiter & Latency Histogram")
+        s = QLabel("Multi-Thread Async Shards • 4K Packet Ring Pool • Dynamic Load Profiles • O(1) Histogram")
         s.setProperty("role", "page_sub")
         title_box.addWidget(t)
         title_box.addWidget(s)
@@ -70,17 +79,14 @@ class StressPage(QWidget):
 
         presets_box = QHBoxLayout()
         presets_box.setSpacing(6)
-        for label, fn in [
-            ("Status 200/s", lambda: self._apply_preset("status", 80, 20, 200, 0, True, 0, 0)),
-            ("Status Max", lambda: self._apply_preset("status", 250, 30, 0, 3, True, 0, 0)),
-            ("Login 1.21", lambda: self._apply_preset("login", 150, 30, 500, 5, False, 0, 0)),
-            ("TCP Hold 2s", lambda: self._apply_preset("tcp", 200, 20, 0, 2, False, 2.0, 0)),
-        ]:
-            btn = QPushButton(label)
-            btn.setProperty("variant", "pill")
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.clicked.connect(fn)
-            presets_box.addWidget(btn)
+        for idx, preset in enumerate(BENCHMARK_PRESETS):
+            if preset.featured:
+                btn = QPushButton(preset.short_label)
+                btn.setProperty("variant", "pill")
+                btn.setToolTip(f"{preset.name}: {preset.description}")
+                btn.setCursor(Qt.CursorShape.PointingHandCursor)
+                btn.clicked.connect(lambda _c=False, i=idx + 1: self._preset_combo.setCurrentIndex(i))
+                presets_box.addWidget(btn)
         hdr.addLayout(presets_box)
         root.addLayout(hdr)
 
@@ -88,12 +94,44 @@ class StressPage(QWidget):
         cfg_card = QFrame()
         cfg_card.setProperty("card", True)
         cfg_lay = QVBoxLayout(cfg_card)
-        cfg_lay.setContentsMargins(14, 12, 14, 12)
-        cfg_lay.setSpacing(10)
+        cfg_lay.setContentsMargins(14, 11, 14, 11)
+        cfg_lay.setSpacing(8)
 
+        # Top Preset Selector Row inside Card
+        preset_bar = QFrame()
+        preset_bar.setProperty("subcard", True)
+        pb_lay = QHBoxLayout(preset_bar)
+        pb_lay.setContentsMargins(10, 6, 12, 6)
+        pb_lay.setSpacing(10)
+
+        pb_lbl = QLabel("PRESET:")
+        pb_lbl.setStyleSheet("color: #38BDF8; font-size: 11px; font-weight: 800; letter-spacing: 0.5px;")
+        pb_lay.addWidget(pb_lbl)
+
+        self._preset_combo = QComboBox()
+        self._preset_combo.setFixedHeight(32)
+        self._preset_combo.setMinimumWidth(275)
+        self._preset_combo.addItem("Custom Configuration", None)
+        for preset in BENCHMARK_PRESETS:
+            self._preset_combo.addItem(
+                f"{preset.name}  [{preset.mode} • {preset.profile} • c={preset.concurrency}]",
+                preset,
+            )
+        self._preset_combo.currentIndexChanged.connect(self._on_preset_index_changed)
+        pb_lay.addWidget(self._preset_combo)
+
+        self._preset_desc_lbl = QLabel(
+            "Manual configuration — adjust parameters freely or select a built-in benchmark preset."
+        )
+        self._preset_desc_lbl.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self._preset_desc_lbl.setWordWrap(False)
+        pb_lay.addWidget(self._preset_desc_lbl, stretch=1)
+        cfg_lay.addWidget(preset_bar)
+
+        # 4x4 Parameter Grid (every cell holds 1 clean widget)
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
-        grid.setVerticalSpacing(8)
+        grid.setVerticalSpacing(7)
 
         def add_labeled(row: int, col: int, text: str, widget: QWidget) -> None:
             lbl = QLabel(text)
@@ -101,6 +139,7 @@ class StressPage(QWidget):
             grid.addWidget(lbl, row, col * 2)
             grid.addWidget(widget, row, col * 2 + 1)
 
+        # Row 0: Target & Protocol
         self._host_edit = QLineEdit("127.0.0.1")
         self._host_edit.setPlaceholderText("IP / Domain")
         self._host_edit.setFixedHeight(34)
@@ -114,6 +153,7 @@ class StressPage(QWidget):
         self._mode_combo = QComboBox()
         self._mode_combo.setFixedHeight(34)
         self._mode_combo.addItems(list(STRESS_MODES))
+        self._mode_combo.currentTextChanged.connect(self._mark_custom_if_manual)
         add_labeled(0, 2, "Mode:", self._mode_combo)
 
         self._proto_combo = QComboBox()
@@ -123,11 +163,30 @@ class StressPage(QWidget):
         self._proto_combo.setCurrentIndex(2)  # 767
         add_labeled(0, 3, "Protocol:", self._proto_combo)
 
+        # Row 1: Algorithm Profile, Multi-Core Threads, Concurrency, Duration
+        self._profile_combo = QComboBox()
+        self._profile_combo.setFixedHeight(34)
+        self._profile_combo.addItems(list(LOAD_PROFILES))
+        self._profile_combo.setToolTip(
+            "constant: steady load | step: 25%->50%->75%->100% stages | "
+            "spike: baseline->peak surge->recovery | wave: smooth sine oscillation"
+        )
+        self._profile_combo.currentTextChanged.connect(self._mark_custom_if_manual)
+        add_labeled(1, 0, "Profile:", self._profile_combo)
+
+        self._threads_spin = ModernSpinBox()
+        self._threads_spin.setRange(1, 16)
+        self._threads_spin.setValue(DEFAULT_THREADS)
+        self._threads_spin.setToolTip("Number of parallel asyncio event-loop OS threads (1-16)")
+        self._threads_spin.valueChanged.connect(self._mark_custom_if_manual)
+        add_labeled(1, 1, "Threads:", self._threads_spin)
+
         self._conc_spin = ModernSpinBox()
-        self._conc_spin.setRange(1, 10000)
-        self._conc_spin.setSingleStep(10)
+        self._conc_spin.setRange(1, 20000)
+        self._conc_spin.setSingleStep(25)
         self._conc_spin.setValue(100)
-        add_labeled(1, 0, "Concurrency:", self._conc_spin)
+        self._conc_spin.valueChanged.connect(self._mark_custom_if_manual)
+        add_labeled(1, 2, "Concurrency:", self._conc_spin)
 
         self._dur_spin = ModernDoubleSpinBox()
         self._dur_spin.setRange(0.0, 86400.0)
@@ -136,16 +195,19 @@ class StressPage(QWidget):
         self._dur_spin.setValue(30.0)
         self._dur_spin.setSuffix(" s")
         self._dur_spin.setToolTip("Test duration in seconds (0 = unlimited)")
-        add_labeled(1, 1, "Duration:", self._dur_spin)
+        self._dur_spin.valueChanged.connect(self._mark_custom_if_manual)
+        add_labeled(1, 3, "Duration:", self._dur_spin)
 
+        # Row 2: Pacing & Timeouts
         self._rate_spin = ModernDoubleSpinBox()
         self._rate_spin.setRange(0.0, 1000000.0)
         self._rate_spin.setDecimals(0)
-        self._rate_spin.setSingleStep(50.0)
+        self._rate_spin.setSingleStep(100.0)
         self._rate_spin.setValue(0.0)
         self._rate_spin.setSuffix(" /s")
-        self._rate_spin.setToolTip("Global req/s rate limit (0 = unlimited)")
-        add_labeled(1, 2, "Rate Limit:", self._rate_spin)
+        self._rate_spin.setToolTip("Global req/s rate limit across all threads (0 = unlimited)")
+        self._rate_spin.valueChanged.connect(self._mark_custom_if_manual)
+        add_labeled(2, 0, "Rate Limit:", self._rate_spin)
 
         self._ramp_spin = ModernDoubleSpinBox()
         self._ramp_spin.setRange(0.0, 600.0)
@@ -153,12 +215,8 @@ class StressPage(QWidget):
         self._ramp_spin.setSingleStep(1.0)
         self._ramp_spin.setValue(0.0)
         self._ramp_spin.setSuffix(" s")
-        add_labeled(1, 3, "Ramp-up:", self._ramp_spin)
-
-        self._fake_host_edit = QLineEdit("")
-        self._fake_host_edit.setPlaceholderText("Default = Host")
-        self._fake_host_edit.setFixedHeight(34)
-        add_labeled(2, 0, "Fake Host:", self._fake_host_edit)
+        self._ramp_spin.valueChanged.connect(self._mark_custom_if_manual)
+        add_labeled(2, 1, "Ramp-up:", self._ramp_spin)
 
         self._timeout_spin = ModernDoubleSpinBox()
         self._timeout_spin.setRange(0.5, 60.0)
@@ -166,12 +224,20 @@ class StressPage(QWidget):
         self._timeout_spin.setSingleStep(0.5)
         self._timeout_spin.setValue(5.0)
         self._timeout_spin.setSuffix(" s")
-        add_labeled(2, 1, "Timeout:", self._timeout_spin)
+        self._timeout_spin.valueChanged.connect(self._mark_custom_if_manual)
+        add_labeled(2, 2, "Timeout:", self._timeout_spin)
 
         self._namelen_spin = ModernSpinBox()
         self._namelen_spin.setRange(3, 16)
         self._namelen_spin.setValue(10)
-        add_labeled(2, 2, "Name Len:", self._namelen_spin)
+        self._namelen_spin.valueChanged.connect(self._mark_custom_if_manual)
+        add_labeled(2, 3, "Name Len:", self._namelen_spin)
+
+        # Row 3: Mode-specific tweaks
+        self._fake_host_edit = QLineEdit("")
+        self._fake_host_edit.setPlaceholderText("Default = Host")
+        self._fake_host_edit.setFixedHeight(34)
+        add_labeled(3, 0, "Fake Host:", self._fake_host_edit)
 
         self._hold_spin = ModernDoubleSpinBox()
         self._hold_spin.setRange(0.0, 300.0)
@@ -180,7 +246,8 @@ class StressPage(QWidget):
         self._hold_spin.setValue(0.0)
         self._hold_spin.setSuffix(" s")
         self._hold_spin.setToolTip("TCP mode: connection hold duration (seconds)")
-        add_labeled(2, 3, "TCP Hold:", self._hold_spin)
+        self._hold_spin.valueChanged.connect(self._mark_custom_if_manual)
+        add_labeled(3, 1, "TCP Hold:", self._hold_spin)
 
         self._junk_spin = ModernSpinBox()
         self._junk_spin.setRange(0, 65536)
@@ -188,39 +255,37 @@ class StressPage(QWidget):
         self._junk_spin.setValue(0)
         self._junk_spin.setSuffix(" B")
         self._junk_spin.setToolTip("TCP mode: random payload bytes to send")
-        add_labeled(3, 0, "TCP Junk:", self._junk_spin)
+        self._junk_spin.valueChanged.connect(self._mark_custom_if_manual)
+        add_labeled(3, 2, "TCP Junk:", self._junk_spin)
 
-        px_lbl = QLabel("SOCKS5 File:")
-        px_lbl.setProperty("role", "muted")
-        grid.addWidget(px_lbl, 3, 2)
-
-        px_wrap = QWidget()
-        px_lay = QHBoxLayout(px_wrap)
-        px_lay.setContentsMargins(0, 0, 0, 0)
-        px_lay.setSpacing(6)
-        self._proxy_edit = QLineEdit("")
-        self._proxy_edit.setPlaceholderText("Optional: proxies.txt (host:port)")
-        self._proxy_edit.setFixedHeight(34)
-        btn_browse = QPushButton("Browse...")
-        btn_browse.setFixedHeight(34)
-        btn_browse.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_browse.clicked.connect(self._browse_proxy)
-        px_lay.addWidget(self._proxy_edit, stretch=1)
-        px_lay.addWidget(btn_browse)
-        grid.addWidget(px_wrap, 3, 3, 1, 5)
+        self._chk_ping = QCheckBox("Send Ping/Pong")
+        self._chk_ping.setToolTip("Status mode: follow Status response with Ping/Pong RTT packet")
+        self._chk_ping.setChecked(True)
+        self._chk_ping.toggled.connect(self._mark_custom_if_manual)
+        add_labeled(3, 3, "SLP Ping:", self._chk_ping)
 
         for c in (1, 3, 5, 7):
             grid.setColumnStretch(c, 1)
         cfg_lay.addLayout(grid)
 
-        # Dedicated action row (clean spacing, never cramped)
+        # Bottom Action & Proxy Row
         ctrl = QHBoxLayout()
         ctrl.setSpacing(10)
 
-        self._chk_ping = QCheckBox("Send Ping/Pong (status mode)")
-        self._chk_ping.setChecked(True)
-        ctrl.addWidget(self._chk_ping)
-        ctrl.addStretch(1)
+        px_lbl = QLabel("SOCKS5 File:")
+        px_lbl.setProperty("role", "muted")
+        ctrl.addWidget(px_lbl)
+
+        self._proxy_edit = QLineEdit("")
+        self._proxy_edit.setPlaceholderText("Optional: proxies.txt (adaptive health-scored pool)")
+        self._proxy_edit.setFixedHeight(34)
+        ctrl.addWidget(self._proxy_edit, stretch=1)
+
+        btn_browse = QPushButton("Browse...")
+        btn_browse.setFixedHeight(34)
+        btn_browse.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_browse.clicked.connect(self._browse_proxy)
+        ctrl.addWidget(btn_browse)
 
         self._btn_start = QPushButton("▶ Start Test")
         self._btn_start.setFixedHeight(34)
@@ -317,6 +382,54 @@ class StressPage(QWidget):
         splitter.addWidget(right_card)
         splitter.setSizes([660, 290])
 
+    # --- Preset Handling ---
+    def _on_preset_index_changed(self, index: int) -> None:
+        preset: Optional[BenchmarkPreset] = self._preset_combo.itemData(index)
+        if preset is None:
+            self._preset_desc_lbl.setText(
+                "Manual configuration — adjust parameters freely or select a built-in benchmark preset."
+            )
+            return
+        self.apply_benchmark_preset(preset)
+
+    def apply_benchmark_preset(self, preset: BenchmarkPreset) -> None:
+        self._applying_preset = True
+        try:
+            self._mode_combo.setCurrentText(preset.mode)
+            self._profile_combo.setCurrentText(preset.profile)
+            self._threads_spin.setValue(preset.threads)
+            self._conc_spin.setValue(preset.concurrency)
+            self._dur_spin.setValue(preset.duration)
+            self._rate_spin.setValue(preset.rate)
+            self._ramp_spin.setValue(preset.ramp)
+            self._timeout_spin.setValue(preset.timeout)
+            self._namelen_spin.setValue(preset.name_len)
+            self._chk_ping.setChecked(preset.ping)
+            self._hold_spin.setValue(preset.hold)
+            self._junk_spin.setValue(preset.junk)
+            self._preset_desc_lbl.setText(preset.description)
+        finally:
+            self._applying_preset = False
+
+        rate_txt = f"{preset.rate:,.0f}/s" if preset.rate > 0 else "unlimited"
+        self.status_message.emit(
+            f"Loaded preset '{preset.name}': mode={preset.mode}, profile={preset.profile}, "
+            f"threads={preset.threads}, c={preset.concurrency}, rate={rate_txt}"
+        )
+
+    def _mark_custom_if_manual(self, *_args) -> None:
+        if self._applying_preset:
+            return
+        if self._preset_combo.currentIndex() != 0:
+            self._applying_preset = True
+            try:
+                self._preset_combo.setCurrentIndex(0)
+                self._preset_desc_lbl.setText(
+                    "Custom (modified) — parameters adjusted manually."
+                )
+            finally:
+                self._applying_preset = False
+
     # --- Public helper for cross-page target handoff ---
     def load_target(
         self, host: str, port: int, fake_host: str = "", protocol: Optional[int] = None
@@ -330,27 +443,6 @@ class StressPage(QWidget):
                     self._proto_combo.setCurrentIndex(idx)
                     return
             self._proto_combo.setCurrentText(str(protocol))
-
-    def _apply_preset(
-        self,
-        mode: str,
-        conc: int,
-        dur: float,
-        rate: float,
-        ramp: float,
-        ping: bool,
-        hold: float,
-        junk: int,
-    ) -> None:
-        self._mode_combo.setCurrentText(mode)
-        self._conc_spin.setValue(conc)
-        self._dur_spin.setValue(dur)
-        self._rate_spin.setValue(rate)
-        self._ramp_spin.setValue(ramp)
-        self._chk_ping.setChecked(ping)
-        self._hold_spin.setValue(hold)
-        self._junk_spin.setValue(junk)
-        self.status_message.emit(f"Applied preset: mode={mode}, c={conc}, rate={rate or 'unlimited'}")
 
     def _browse_proxy(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -400,6 +492,8 @@ class StressPage(QWidget):
             concurrency=self._conc_spin.value(),
             duration=self._dur_spin.value(),
             mode=self._mode_combo.currentText(),
+            profile=self._profile_combo.currentText(),
+            threads=self._threads_spin.value(),
             rate=self._rate_spin.value(),
             ramp=self._ramp_spin.value(),
             timeout=self._timeout_spin.value(),
@@ -423,11 +517,13 @@ class StressPage(QWidget):
         self._btn_stop.setEnabled(True)
 
         self._console.appendPlainText(
-            f">>> Starting -> {cfg.host}:{cfg.port} | mode={cfg.mode} | "
-            f"c={cfg.concurrency} | d={cfg.duration}s | rate={cfg.rate or 'unlimited'}"
+            f">>> Starting -> {cfg.host}:{cfg.port} | mode={cfg.mode} | profile={cfg.profile} | "
+            f"threads={cfg.threads} | c={cfg.concurrency} | d={cfg.duration}s | rate={cfg.rate or 'unlimited'}"
             + (f" | proxies={len(proxies)}" if proxies else "")
         )
-        self.status_message.emit(f"Running stress test: {cfg.host}:{cfg.port} ({cfg.mode})...")
+        self.status_message.emit(
+            f"Running benchmark: {cfg.host}:{cfg.port} ({cfg.mode}, {cfg.profile}, {cfg.threads} threads)..."
+        )
 
         worker = StressTestWorker(cfg, parent=self)
         worker.tick.connect(self._on_tick)
@@ -440,12 +536,14 @@ class StressPage(QWidget):
     def stop_test(self) -> None:
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_stop()
-            self._console.appendPlainText(">>> Sending graceful stop signal...")
-            self.status_message.emit("Stopping stress test...")
+            self._console.appendPlainText(">>> Sending graceful stop signal to all worker threads...")
+            self.status_message.emit("Stopping benchmark...")
 
     def _on_tick(self, snap: TickSnapshot) -> None:
-        self._card_rps.set_value(f"{snap.rps:,.0f}", f"OK {snap.ok_rps:,.0f}/s")
-        self._card_attempts.set_value(f"{snap.attempts:,}", f"elapsed {snap.elapsed:.1f}s")
+        self._card_rps.set_value(f"{snap.rps:,.0f}", f"OK {snap.ok_rps:,.0f}/s • {snap.phase}")
+        self._card_attempts.set_value(
+            f"{snap.attempts:,}", f"{snap.elapsed:.1f}s • {snap.active_workers} active"
+        )
         ok_pct = (snap.ok / snap.attempts * 100.0) if snap.attempts else 0.0
         self._card_ok.set_value(f"{snap.ok:,}", f"{ok_pct:.1f}% success")
         self._card_fail.set_value(f"{snap.fail:,}", f"{len(snap.errors)} error types")
@@ -483,7 +581,10 @@ class StressPage(QWidget):
         self._progress.setValue(1000)
 
         lat = summary["latency_ms"]
-        self._card_rps.set_value(f"{summary['rate']:,.0f}", "avg req/s")
+        self._card_rps.set_value(
+            f"{summary['rate']:,.0f}",
+            f"avg req/s ({summary.get('threads', 1)}T • {summary.get('profile', 'constant')})",
+        )
         self._card_attempts.set_value(f"{summary['attempts']:,}", f"total {summary['duration']:.2f}s")
         ok_pct = (summary["ok"] / summary["attempts"] * 100.0) if summary["attempts"] else 0.0
         self._card_ok.set_value(f"{summary['ok']:,}", f"{ok_pct:.1f}% success")
@@ -499,7 +600,7 @@ class StressPage(QWidget):
             f"p50={lat['p50']:.1f}ms p95={lat['p95']:.1f}ms p99={lat['p99']:.1f}ms ==="
         )
         self.status_message.emit(
-            f"Stress test completed: {summary['ok']:,}/{summary['attempts']:,} OK ({summary['rate']:,.0f} req/s)"
+            f"Benchmark completed: {summary['ok']:,}/{summary['attempts']:,} OK ({summary['rate']:,.0f} req/s)"
         )
 
     def _on_error(self, err: str) -> None:

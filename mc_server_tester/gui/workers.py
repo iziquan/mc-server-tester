@@ -6,7 +6,7 @@ from typing import Optional
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from ..core.engine import run as run_stress_engine
+from ..core.engine import StopController, run as run_stress_engine
 from ..core.status_checker import check_server_status, check_servers_batch
 from ..models import ServerStatusResult, StressConfig, TickSnapshot
 
@@ -87,25 +87,19 @@ class StressTestWorker(QThread):
     def __init__(self, cfg: StressConfig, parent=None) -> None:
         super().__init__(parent)
         self._cfg = cfg
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._stop_event: Optional[asyncio.Event] = None
+        self._controller: Optional[StopController] = None
         self._stop_requested = False
 
     def request_stop(self) -> None:
         self._stop_requested = True
-        loop = self._loop
-        ev = self._stop_event
-        if loop is not None and ev is not None and not loop.is_closed():
-            try:
-                loop.call_soon_threadsafe(ev.set)
-            except RuntimeError:
-                pass
+        ctrl = self._controller
+        if ctrl is not None:
+            ctrl.stop()
 
-    def _on_ready(self, loop: asyncio.AbstractEventLoop, stop_ev: asyncio.Event) -> None:
-        self._loop = loop
-        self._stop_event = stop_ev
+    def _on_controller(self, ctrl: StopController) -> None:
+        self._controller = ctrl
         if self._stop_requested:
-            stop_ev.set()
+            ctrl.stop()
 
     def _on_tick(self, snap: TickSnapshot) -> None:
         self.tick.emit(snap)
@@ -116,7 +110,7 @@ class StressTestWorker(QThread):
                 run_stress_engine(
                     self._cfg,
                     on_tick=self._on_tick,
-                    on_ready=self._on_ready,
+                    on_controller=self._on_controller,
                     install_signals=False,
                 )
             )
@@ -124,5 +118,4 @@ class StressTestWorker(QThread):
         except Exception as e:
             self.error_occurred.emit(f"{type(e).__name__}: {e}")
         finally:
-            self._loop = None
-            self._stop_event = None
+            self._controller = None

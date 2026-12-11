@@ -1,12 +1,14 @@
 """Data models and protocol constants shared across protocol, core, CLI, and GUI."""
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 DEFAULT_PROTOCOL = 767  # Minecraft 1.21
 RAKNET_MAGIC = bytes.fromhex("00ffff00fefefefefdfdfdfd12345678")
+DEFAULT_THREADS = min(4, max(1, (os.cpu_count() or 2) // 2))
 
 PROTOCOL_PRESETS: list[tuple[str, int]] = [
     ("1.21.4 (769)", 769),
@@ -25,6 +27,7 @@ PROTOCOL_PRESETS: list[tuple[str, int]] = [
 ]
 
 STRESS_MODES: tuple[str, ...] = ("status", "login", "tcp", "legacy")
+LOAD_PROFILES: tuple[str, ...] = ("constant", "step", "spike", "wave")
 
 
 @dataclass(slots=True)
@@ -44,6 +47,8 @@ class StressConfig:
     concurrency: int = 100
     duration: float = 30.0
     mode: str = "status"
+    profile: str = "constant"
+    threads: int = 1
     rate: float = 0.0
     ramp: float = 0.0
     timeout: float = 5.0
@@ -60,6 +65,10 @@ class StressConfig:
     def __post_init__(self) -> None:
         if not self.fake_host:
             self.fake_host = self.host
+        if self.threads < 1:
+            self.threads = 1
+        if self.profile not in LOAD_PROFILES:
+            self.profile = "constant"
 
 
 @dataclass(slots=True)
@@ -74,6 +83,8 @@ class TickSnapshot:
     p95: float
     p99: float
     avg_ms: float
+    active_workers: int
+    phase: str
     errors: dict[str, int]
     line: str
 

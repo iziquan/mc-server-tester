@@ -92,11 +92,11 @@ class MainWindow(QMainWindow):
         ic_hdr = QLabel("ENGINE PERFORMANCE")
         ic_hdr.setStyleSheet("color: #38BDF8; font-size: 10px; font-weight: 700; letter-spacing: 0.5px;")
         ic_body = QLabel(
-            "• Buffered Async Stream\n"
-            "• Coalesced Packet Frames\n"
-            "• O(1) Slot Rate Limiter\n"
+            "• Multi-Thread Async Shards\n"
+            "• 4K Packet Ring Pools O(1)\n"
+            "• Step / Spike / Wave Profiles\n"
             "• O(1) Latency Histogram\n"
-            "• DNS SRV TTL Cache"
+            "• Adaptive SOCKS5 Pool"
         )
         ic_body.setStyleSheet("color: #94A3B8; font-size: 11px; line-height: 1.4;")
         ic_lay.addWidget(ic_hdr)
